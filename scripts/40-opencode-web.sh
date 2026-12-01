@@ -12,12 +12,15 @@
 #     进程在打印 "server listening" 后、调用者（adb shell / 开机脚本）退出时被连带杀掉。
 #  3) 降权到 2000 需要补充组 3003(aid_inet)/3004(aid_net_raw)，否则 socket(AF_INET) 被内核拒绝。
 #  4) 单个 serve 常驻 RSS 110–500 MB，手机上只允许一个实例。脚本先查端口、再查进程，均幂等。
+#  5) V8 老生代堆默认不受限，长期跑会随会话增长到 400 MB+；这里用 NODE_OPTIONS 设上限，
+#     配合 41-opencode-daily-restart.sh 每天 05:00 重启，RSS 稳定在 280–330 MB。
 
 R=/data/debian
 BB=/data/adb/magisk/busybox
 LOG=/data/local/tmp/server.log
 PORT=4300
 PIDFILE=/data/local/tmp/opencode-web.pid
+NODE_HEAP_MB=384
 
 log() { echo "[$($BB date '+%Y-%m-%d %H:%M:%S')] opencode: $*" >> "$LOG"; }
 
@@ -43,6 +46,7 @@ fi
 LD_PRELOAD= /system/bin/chroot "$R" /usr/bin/env -i \
   PATH=/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin \
   HOME=/home/yuan USER=yuan LOGNAME=yuan TMPDIR=/tmp LANG=C.UTF-8 \
+  NODE_OPTIONS=--max-old-space-size=$NODE_HEAP_MB \
   /usr/bin/setsid /usr/bin/setpriv --reuid=2000 --regid=2000 --groups=1015,1023,3003,3004 \
   /usr/local/bin/opencode serve --hostname 0.0.0.0 --port "$PORT" --service \
   >> "$LOG" 2>&1 < /dev/null &

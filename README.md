@@ -112,7 +112,11 @@ oppo-r9sk-root/
 │   ├── 10-server.sh              ← /data/adb/service.d 开机自启（挂载 + 网络组 + sshd + 无线 adb 兜底）
 │   ├── 20-nginx.sh               ← 可选：开机以 yuan 身份拉起 nginx:8080
 │   ├── 30-zerotier.sh            ← 可选：开机拉起 ZeroTier（含 /dev/net/tun 软链 + 策略路由）
-│   ├── 40-opencode-web.sh        ← 可选：开机以 yuan 身份拉起 opencode serve:4300（0.0.0.0）
+│   ├── 31-zerotier-rule.sh       ← ZT 策略路由守护（setsid 常驻，规则被 netd 清掉后自动补回）
+│   ├── 32-predexopt.sh           ← 手动/守护：给大 APK 预生成 oat（默认 interpret-only，可 --filter speed）
+│   ├── 35-predexopt.sh           ← 可选：开机拉起 32 的守护（每 15 分钟扫一次 >=80MB 的包）
+│   ├── 40-opencode-web.sh        ← 可选：开机以 yuan 身份拉起 opencode serve:4300（0.0.0.0，V8 堆封顶 384 MB）
+│   ├── 41-opencode-daily-restart.sh ← 可选：每天 05:00 后重启一次 serve（清堆/会话缓存，doze 安全）
 │   ├── connect-wifi.sh           ← 无屏给 Android 6 写 WiFi（接参数，不写死凭据）
 │   ├── chroot.sh                 ← 手动进 Debian chroot 的入口
 │   ├── debloat-list.txt          ← 去预装清单（58 个包，按类别分组，删/恢复共用）

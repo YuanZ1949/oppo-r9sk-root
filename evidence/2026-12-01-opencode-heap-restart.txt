@@ -1,0 +1,84 @@
+# 2026-12-01 opencode V8 堆上限 + 每日重启（41-opencode-daily-restart.sh）
+# 设备 244fda8a / Android 6 / Magisk 23.0 / chroot Debian 12；采集时间 19:38–19:56 CST
+
+## 0. 改动前（同日内存评估，uptime 12h54m）
+
+Total 3,681,580 kB / MemAvailable 1.34 GB / zram 换出 637 MB（2 GB 容量，实占 179 MB）
+chroot 532 MB 为最大单一内存方，其中：
+  opencode serve 387 MB（启动 350 MB，单调上涨）
+  opencode serve VmHWM 555,876 kB
+41 尚未部署（旧版 05:00–05:04 固定窗口，从未真正触发过）
+
+## 1. 部署（19:38 / 19:53）
+
+$ ls -l /data/adb/service.d/
+-rwxr-xr-x root root 2932 2026-12-01 19:38 40-opencode-web.sh
+-rwxr-xr-x root root 3603 2026-12-01 19:53 41-opencode-daily-restart.sh
+
+$ md5sum /data/adb/service.d/{40,41}-*.sh        # 与仓库工作区一致
+e1a88b048c24f26e67d06bd3034a7679  40-opencode-web.sh
+99cbd846000d7c1276e2d34ccc5f457a  41-opencode-daily-restart.sh
+
+# 40 的关键改动
+NODE_OPTIONS=--max-old-space-size=384
+
+## 2. 部署前旧进程（19:40，未重启）
+
+pid=1382  /usr/local/bin/opencode serve --hostname 0.0.0.0 --port 4300 --service
+  NODE_OPTIONS=--max-old-space-size=384     <- 已生效
+  VmHWM 555876 kB / VmRSS 307640 kB
+
+## 3. 调度逻辑离线模拟（4399 假进程，不碰生产 4300）
+
+$ PORT=4399 RUN_HOUR=19 sh /data/local/tmp/sim/41.sh     # SLEEP_FAST=2
+
+=== 0) 先起一个旧实例 ===
+old pid=13531
+=== 1) 起守护（当天已 seed）→ 不立刻重启 ===
+pids still: 13531
+[19:53:02] daily-restart daemon start pid=13551 (run_hour=19 port=4399)
+[19:53:02] chroot ready, today marked done, waiting for >= 19:00
+=== 2) 同日再轮询两轮 → 不重复重启 ===
+# 日志无新增
+=== 3) 删 flag 模拟跨天 → TERM 旧 pid 再起新 pid ===
+[19:53:12] restart begin (mem: MemAvailable: 1422396 kB)
+[19:53:12] stopped: 13531
+[19:53:16] restart done, pid=13673 (VmRSS: 1392 kB)
+new pids: 13673   (old=13531)
+=== 4) 收尾 ===
+clean
+
+结论：冷启动拉起 / 同日去重 / 跨天 kill+restart 三条路径都正确。
+
+## 4. 真机重启验收（19:53:48 起）
+
+$ adb reboot && getprop sys.boot_completed
+1                                      # boot 完成
+
+$ sh /data/local/tmp/verify41.sh
+=== pgrep -f (pattern 命中生产进程) ===
+1277
+pid=925   /sbin/.magisk/busybox/busybox sh /data/adb/service.d/41-opencode-daily-restart.sh
+pid=1277  /usr/local/bin/opencode serve --hostname 0.0.0.0 --port 4300 --service
+          VmRSS 114788 kB / VmHWM 120568 kB
+          NODE_OPTIONS=--max-old-space-size=384
+=== 41 daemon ===
+pid=925  ppid=1                        # init 收养，真常驻（非 adb su 子进程）
+=== log ===
+[19:53:48] daily-restart daemon start pid=925 (run_hour=5 port=4300)
+[19:53:50] chroot ready, today marked done, waiting for >= 5:00
+
+$ grep -E '^(PPid|Name)' /proc/925/status ; netstat -tln | grep 4300 ; grep MemAvailable /proc/meminfo
+Name: busybox
+PPid: 1
+tcp 0 0 0.0.0.0:4300 0.0.0.0:* LISTEN
+MemAvailable: 2002100 kB
+
+$ curl http://192.168.2.205:4300/
+http_code=200 time=1.604932           # 冷启动首个请求
+
+## 5. 结论
+
+- 堆上限已生效（NODE_OPTIONS 进 environ），空闲 RSS 由 307 MB（12 h 后）降到 114 MB（冷启）。
+- 41 已以 PPid=1 常驻，当天 seed、次日 05:00 之后第一个轮询触发；doze 醒来晚点也不会漏。
+- 未做：真实 05:00 的到点触发（需等到次日），已用同参数离线模拟覆盖同一代码路径。
