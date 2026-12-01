@@ -48,50 +48,32 @@ else
   log "start rc=$?"
 fi
 
-# ---- 4) 补 Android 策略路由 ----
-# 放后台跑：ZT 接口出现时间不可控（几秒到 2 分钟），不能阻塞开机脚本；
-# 规则加好后转入低频守护（netd 重启/切网会清掉自定义规则，每 5 分钟复核一次）。
+# ---- 4) 补 Android 策略路由（独立守护进程）----
+# 规则本身：`ip rule add to <zt 子网> lookup main priority 21000`
+# 为什么不能"开机加一次就完事"：切网 / 移动数据上线 / netd 重启都会重建规则链，
+# 自定义规则会被清掉；2026-11-29 实测 11-24 加的规则 5 天后已消失，ZT 全不通。
+# 旧实现是这里的 `( ... ) &` 子壳，跟随开机脚本父进程，父进程退出后它就死了 →
+# 改为启动独立守护：setsid 脱离（ppid=1），无限复核，永不退出。
+# 守护脚本：/data/local/tmp/31-zerotier-rule.sh（单实例由它自己的 pid 文件保证）
 #
-# 子网缓存 /data/local/tmp/zt-subnet.txt：开机会比 ZT 接口更早读到，用来「先加规则」，
-# 这样接口一出现就能通，不用等检测循环。首次开机没有缓存也无妨，检测到后写回。
-(
-  DET=/data/local/tmp/zt-subnet.txt
-
-  CACHED=$(cat "$DET" 2>/dev/null)
-  if [ -n "$CACHED" ]; then
-    if ip rule show 2>/dev/null | grep -q "to $CACHED lookup main"; then
-      :
-    else
-      ip rule add to "$CACHED" lookup main priority 21000 && log "policy rule added (cached): to $CACHED lookup main"
-    fi
+# 先同步补一条（用上次缓存到的子网），不等守护——守护起不来时 ZT 也不至于全断；
+# 这条规则加在 zt 接口出现之前是合法的，接口一 UP 立刻生效。
+DET=/data/local/tmp/zt-subnet.txt
+CACHED=$(cat "$DET" 2>/dev/null)
+if [ -n "$CACHED" ]; then
+  if ip rule show 2>/dev/null | grep -q "to $CACHED lookup main"; then
+    log "policy rule already present (cached): to $CACHED"
+  elif ip rule add to "$CACHED" lookup main priority 21000 2>>"$LOG"; then
+    log "policy rule added (cached, sync): to $CACHED lookup main"
+  else
+    log "WARN: sync policy rule add failed (cached): to $CACHED"
   fi
+fi
 
-  i=0
-  ZTRT=""
-  while [ $i -lt 450 ]; do
-    ZTRT=$(ip -4 route show 2>/dev/null | $BB awk '/ dev zt/ && /proto kernel/ {print $1; exit}')
-    [ -n "$ZTRT" ] && break
-    # 前几次循环把原始路由表写进日志，便于排查（首次开机会用到）
-    [ $i -lt 3 ] && log "diag: route=[$(ip -4 route show 2>/dev/null | tr '\n' ';')]"
-    sleep 2
-    i=$((i + 1))
-  done
-
-  if [ -z "$ZTRT" ]; then
-    log "zt route not found after 15min, policy rule skipped"
-    exit 0
-  fi
-
-  log "zt subnet detected: $ZTRT"
-  echo "$ZTRT" > "$DET"
-
-  while :; do
-    if ip rule show 2>/dev/null | grep -q "to $ZTRT lookup main"; then
-      :
-    else
-      ip rule add to "$ZTRT" lookup main priority 21000 && log "policy rule added: to $ZTRT lookup main"
-    fi
-    sleep 300
-  done
-) &
-log "policy-rule watcher started (bg)"
+W=/data/local/tmp/31-zerotier-rule.sh
+if [ -f "$W" ]; then
+  setsid /system/bin/sh "$W" >/dev/null 2>&1 &
+  log "policy-rule daemon requested (setsid, log=/data/local/tmp/zt-watch.log)"
+else
+  log "missing $W, policy-rule daemon skipped (ZT 子网将不可达)"
+fi

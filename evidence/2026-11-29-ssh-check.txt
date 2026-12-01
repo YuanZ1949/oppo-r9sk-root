@@ -1,0 +1,147 @@
+# 2026-11-29 SSH 体检 + ZeroTier 策略路由守护修复 + 开机 dex2oat 死循环处置
+# 设备：OPPO R9sk / ColorOS 6.0.1 / 内核 3.18.24 / Debian 12 chroot（sshd 0.0.0.0:2222）
+# 说明：只记录结论与关键命令输出；不含任何私钥/口令/provider 凭据
+
+## 0. 结论
+
+- SSH 本身健康：LAN(192.168.2.205) 与 ZeroTier(192.168.193.5) 双通，仅公钥、禁 root、AllowUsers yuan。
+- 但发现两个真问题（都已修）：
+  1) 维护 ZT 策略路由的守护进程不在跑 —— 规则只是"上一轮加的还在"，netd 一重建就全断；
+  2) QQ（394 MB APK）开机 dex2oat OOM 死循环 → system_server 看门狗重启，形成"重启→卡编译→再重启"。
+
+## 1. sshd 现状
+
+$ ssh -p 2222 yuan@192.168.2.205 'sshd -V; ss -tln | grep 2222; pgrep -a sshd'
+OpenSSH_9.2, OpenSSL 3.0.22 25 Aug 2026
+LISTEN 0      128               0.0.0.0:2222       0.0.0.0:*
+1136 sshd: /usr/sbin/sshd -p 2222 -o PidFile=/run/sshd.pid [listener] 0 of 10-100 startups
+
+$ grep -vE '^\s*(#|$)' /etc/ssh/sshd_config.d/10-r9sk.conf
+Port 2222
+ListenAddress 0.0.0.0
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+AuthorizedKeysFile .ssh/authorized_keys
+AllowUsers yuan
+UseDNS no
+PrintMotd no
+AcceptEnv LANG LC_*
+
+$ wc -l ~/.ssh/authorized_keys
+3 /home/yuan/.ssh/authorized_keys
+# 权限 600 yuan:yuan；主机密钥 ecdsa/ed25519/rsa 齐全（/etc/ssh/ssh_host_*）
+
+$ ssh -p 2222 yuan@192.168.2.205 'echo LAN_OK'   -> LAN_OK
+$ ssh -p 2222 yuan@192.168.193.5 'echo ZT_OK'    -> ZT_OK
+
+# 已知缺口：chroot 里没有 syslog（/dev/log 不存在），sshd 的登录/失败日志没有落盘，
+# 无法事后审计爆破尝试。2222 只在 LAN + ZT 内可达，暂可接受。
+
+## 2. 问题一：ZT 策略路由守护其实没在跑
+
+$ adb shell su -c 'cat /data/local/tmp/zt-rule.pid; ls -d /proc/21199'
+21199
+/proc/21199: No such file or directory          # 守护死了
+$ adb shell su -c 'ip rule show | grep 21000'
+21000:  from all to 192.168.193.0/24 lookup main # 规则还在（上一轮加的），所以 ZT 暂时通
+
+### 2.1 根因 A：手动 adb 起的守护随会话结束被收走
+日志只有 start + rule added，之后无任何输出，/proc 消失；adb 会话一断，su 会话里的进程被杀。
+=> 守护只信开机路径（service.d → init 上下文，PPid=1）。
+
+### 2.2 根因 B：pid 文件里的旧 PID 被系统复用
+2026-11-29 23:56 重启后：
+$ adb shell su -c 'ip rule show | grep 21000'   -> 空（规则没了）
+$ cat /data/local/tmp/zt-rule.pid               -> 2933
+$ grep -E '^(Uid|PPid)' /proc/2933/status
+Uid: 1000 1000 1000 1000                          # system，不是我们的 shell 脚本
+PPid: 850
+=> 脚本只判断 [ -d /proc/$OLD ]，pid 复用后误判"已在运行"直接退出，规则从此没人维护。
+
+### 2.3 修复
+- scripts/31-zerotier-rule.sh：单实例判断改为核对 /proc/<pid>/cmdline 是否含 31-zerotier-rule。
+- scripts/30-zerotier.sh：拉起守护前，先用 zt-subnet.txt 缓存同步加一条规则（守护起不来也不至于全断）。
+
+### 2.4 验收（2026-11-29 23:58 重启，28 s 完成）
+[2026-11-29 23:58:13] zerotier: policy rule added (cached, sync): to 192.168.193.0/24 lookup main
+[2026-11-29 23:58:13] zerotier: policy-rule daemon requested (setsid, log=/data/local/tmp/zt-watch.log)
+[2026-11-29 23:58:13] start pid=3783 subnet=[192.168.193.0/24]
+[2026-11-29 23:58:43] rule added: to 192.168.193.0/24 lookup main priority 21000   # zt 接口起来后 netd 重建规则链，守护补回
+
+$ grep -E '^(Uid|PPid)' /proc/3783/status
+Uid: 0 0 0 0        # root
+PPid: 1             # setsid 脱离
+
+# 真删真恢复
+$ ip rule del to 192.168.193.0/24 lookup main priority 21000   -> count=0
+# 等 75 s
+$ ip rule show | grep -c 21000                                 -> 1（守护自动加回）
+$ ssh -p 2222 yuan@192.168.193.5 'echo ZT_OK_AFTER_RESTORE'    -> ZT_OK_AFTER_RESTORE
+
+## 3. 问题二：QQ 开机 dex2oat OOM 死循环 → 看门狗重启
+
+### 3.1 现象
+adb reboot 后 sys.boot_completed 长时间为 0，bootanimation 一直转；logcat：
+  dex2oat : Failed to allocate a 144 byte allocation with 0 free bytes and 0B until OOM
+  dex2oat : Alloc concurrent mark sweep GC freed 0(0B) ... 0% free, 511MB/512MB
+  cmdline: /system/bin/dex2oat --zip-fd=6 --zip-location=base.apk --oat-fd=7 \
+           --oat-location=/data/app/com.tencent.mobileqq-1/oat/arm64/base.odex ... -Xmx512m
+base.apk = 394,238,266 字节；VmRSS 1.1 GB；8 线程（ro.sys.fw.dex2oat_thread_count=8）。
+一次 6 分钟没完；期间设备自行重启过一次（system_server 被 dexopt 拖住 → 看门狗），形成循环。
+
+### 3.2 走过的弯路（都失败，记下来省时间）
+- kill -9 dex2oat：能解开当次启动，但没产出 oat，下次开机继续重编（还留下了"半截状态"的错觉）。
+- pm install -r <apk>：被 OPPO 的 PackageInstallerActivity 拦截，弹确认框，pm 进程 futex 等到天荒地老。
+- pm install-create/write/commit：root 创建的 session（uid 0）commit 报 SecurityException；
+  必须用 shell（uid 2000）建/写/提交，installerUid 才一致。
+- dex2oat --compiler-filter=verify：Android 6 不认（verify 是 Android 7 才有的值）→ interpret-only。
+- dex2oat --zip-file / --zip-fd + exec 重定向：fd 不被继承（Bad file descriptor），改用 --dex-file。
+
+### 3.3 有效修法：直接预生成 interpret-only 的 oat
+$ /system/bin/dex2oat --dex-file=<apk> --dex-location=<apk> --oat-file=<oat> \
+    --instruction-set=arm64 --instruction-set-variant=generic --instruction-set-features=default \
+    --runtime-arg -Xms64m --runtime-arg -Xmx1024m -j4 --compiler-filter=interpret-only
+dex2oat rc=0
+-rw-r--r-- system install 425788072 2026-11-29 23:55 base.odex   # u:object_r:dalvikcache_data_file:s0
+# 注意：oat 目录里 root 能创建文件，但 rm/chmod 被 SELinux 拦；用 : > file 覆盖即可。
+
+### 3.4 验收
+$ adb reboot → BOOT_COMPLETED at 28.3 s（之前 6 分钟+ 卡死）
+$ ps | grep dex2oat | wc -l   -> 0
+$ pm path com.tencent.mobileqq -> package:/data/app/com.tencent.mobileqq-2/base.apk
+（重装产生了 -2 目录，-1 为旧目录残留，系统会自行清理）
+
+## 4. 最终状态（2026-11-30 00:12）
+
+- 重启 28~31 s；SSH LAN/ZT 双通；ZT 规则在、守护 root/PPid=1 常驻、删规则 10~60 s 内自动补回。
+- 无 dex2oat 残留；QQ 已能正常启动（253 线程，RSS ~415 MB）。
+- 负载 10~11（1 分钟）主要来自用户 App：com.tencent.mm:appbrand1 39% CPU、QQ 常驻；
+  system_server 3%。不是我们的服务。
+
+## 5. 防护脚本 + 微信同样缺 oat（2026-11-30 00:09）
+
+$ sh 32-predexopt.sh --list --min-mb 80
+MISS com.tencent.mm      271283248B isa=arm64 oat=/data/app/com.tencent.mm-2/oat/arm64/base.odex
+OK   com.tencent.mobileqq 394238266B isa=arm64 oat=/data/app/com.tencent.mobileqq-2/oat/arm64/base.odex
+
+=> QQ 的 oat 已在（23:55 生成）；**微信 271 MB 也没有 oat**，是下一颗开机炸弹。
+
+$ sh 32-predexopt.sh --pkg com.tencent.mm
+[2026-11-30 00:09:02] compile: com.tencent.mm isa=arm64 apk=271283248B oat=/data/app/com.tencent.mm-2/oat/arm64/base.odex
+[2026-11-30 00:10:12] OK: com.tencent.mm oat=164135592B        # 70 s
+
+新增脚本：
+- scripts/32-predexopt.sh：--pkg / --scan / --list / --daemon，interpret-only，-j2 -Xmx1024m，
+  跳过 split APK 与 /system/app，失败用 `: >` 截断（SELinux 不许 rm/chmod）。
+- scripts/35-predexopt.sh：service.d 包装，setsid 起 `--daemon 900`。
+
+开机验收（00:11:59）：
+[2026-11-30 00:11:59] predexopt: daemon requested (min 80MB, interval 900s, log=/data/local/tmp/predexopt.log)
+[2026-11-30 00:11:59] daemon start pid=1016 interval=900s min=80MB
+Uid: 0 0 0 0 / PPid: 1；BOOT_COMPLETED 30 s；dex2oat 残留 0；SSH LAN/ZT 双通。
+
+部署坑：service.d 里新建的脚本是 644 → **Magisk 不执行**（首轮重启没有 predexopt 日志）。
+chmod 在 /data/adb 被 SELinux 拦；解法是在 /data/local/tmp `chmod 755` 后 `cp` 过去（cp 保留源权限）。
+
