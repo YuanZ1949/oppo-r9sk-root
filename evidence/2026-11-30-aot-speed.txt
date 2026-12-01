@@ -1,0 +1,85 @@
+# 2026-11-30 ART 6.0.1 `DoCall` 竞争崩溃 → 大 APK AOT 编译实测
+
+设备：OPPO R9sk / ColorOS 6.0.1 (Android 6.0.1, MMB29M) / 3.68 GB RAM
+目的：确认 `com.tencent.mobileqq:MSF` 的 native crash 成因，并尝试用 `speed` oat 绕开。
+
+## 1. 崩溃现场（tombstone_07，00:16:32 开机时）
+
+```
+pid: 2174, tid: 3523, name: thread_sp_norma  >>> com.tencent.mobileqq:MSF <<<
+signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0
+#00 __tree_balance_after_insert                              libart.so
+#01 __tree<...MethodReference...>::__insert_unique           libart.so
+#02 SafeMap<MethodReference, SafeMap<u32,set<u32>>>::Overwrite  libart.so
+#03 art::interpreter::DoCall<false,false>+1716                libart.so
+#04 ExecuteGotoImpl / artInterpreterToInterpreterBridge       （后面全是解释器帧）
+```
+
+结论：ART 6.0.1 解释器 `DoCall` 里 `new String(...)` 的改写缓存
+（`runtime/interpreter/interpreter_common.cc:664`，`Runtime::GetStringInitMap()`
+返回无锁可变引用）被多线程并发 `Overwrite` → 红黑树损坏。
+`speed` 编译会把 `String.<init>` 换成 `StringFactory`，编译后的代码不进这段；
+`interpret-only` 让所有代码走解释器，放大了触发概率。
+
+## 2. QQ（394 MB）speed 编译：4 次全失败
+
+`/data/local/tmp/speed-build.log`（编到临时文件，失败不动线上 oat）：
+
+```
+[01:18:13] start com.tencent.mobileqq apk=.../com.tencent.mobileqq-2/base.apk
+terminating with uncaught exception of type std::bad_alloc: std::bad_alloc
+[01:26:28] FAIL com.tencent.mobileqq rc=134 tmp=0B (live oat untouched)     # speed / Optimizing
+[01:27:31] start com.tencent.mobileqq filter=space
+Segmentation fault
+[01:35:52] FAIL com.tencent.mobileqq rc=139 tmp=0B (live oat untouched)     # space / Optimizing
+[01:36:40] start com.tencent.mobileqq filter=speed backend=Quick
+terminating with uncaught exception of type std::bad_alloc
+[01:43:25] FAIL com.tencent.mobileqq rc=134 tmp=0B (live oat untouched)     # speed / Quick / Xmx1024m
+[01:48:28] start com.tencent.mobileqq filter=speed backend=Quick
+Segmentation fault
+[01:48:28] FAIL com.tencent.mobileqq rc=139 tmp=0B (live oat untouched)     # speed / Quick / Xmx2048m
+```
+
+`dmesg` 在这几个时间点**没有** `lowmemorykiller` 记录（不是系统 OOM），
+是 dex2oat 自身在大包上分配失败/崩溃 → 该 ROM 的 ART 6.0.1 编不动 394 MB 的 QQ。
+QQ 保留 `interpret-only`：`425,788,072 B`，`system:install`。
+
+## 3. 微信（271 MB）speed 编译：成功
+
+```
+[01:44:03] start com.tencent.mm filter=speed backend=Quick apk=.../com.tencent.mm-2/base.apk
+[01:48:03] OK com.tencent.mm new=609436328B live=609436328B owner=system:install
+```
+
+`--compiler-backend=Quick` 比默认 Optimizing 省内存，是 394 MB 以下包能编成功的关键。
+
+## 4. 重启验收（两次）
+
+```
+BOOT_COMPLETED at 32s      dex2oat 残留 0   （微信 speed 609MB + QQ interpret-only 425MB）
+BOOT_COMPLETED at 27.9s    dex2oat 残留 0
+```
+
+- oat mtime 开机后**不变**（`01:48` / `01:16`）→ PMS 认可，没有开机重编。
+- `/data/tombstones/` 无新增 → 连续两次开机 MSF 都没崩。
+- 守护：`31-zerotier-rule.sh` pid 3737（`ip rule | grep -c 21000` = 1）、
+  `32-predexopt.sh --daemon 900` pid 1033 均随开机启动。
+
+## 5. 两个新坑
+
+1. **直接截断线上 oat 再编**：第一次尝试（`--force` 原地编）被 LMK 杀掉后留下
+   0 字节 `base.odex`；PMS 会当它无效，下次开机用 `speed + 512m + 8 线程` 重编 → 又 OOM。
+   已改为**编到 `/data/local/tmp` 临时文件，成功才 `cat` 覆盖**，并加 `oom_score_adj=-1000`。
+2. **Magisk `su` 退出会收掉后台子进程**：`setsid … &`、`nohup … &` 都活不过 su 会话
+   （tick 脚本实测 0 行输出），长任务只能在存活的前台 adb shell 里跑，或走 `service.d` 开机路径。
+
+## 6. 现场命令
+
+```sh
+adb shell su -c "sh /data/local/tmp/32-predexopt.sh --list --min-mb 80"
+# OK   com.tencent.mm 271283248B oat=/data/app/com.tencent.mm-2/oat/arm64/base.odex
+# OK   com.tencent.mobileqq 394238266B oat=/data/app/com.tencent.mobileqq-2/oat/arm64/base.odex
+adb shell su -c "ls -l /data/app/com.tencent.mm-2/oat/arm64/base.odex /data/app/com.tencent.mobileqq-2/oat/arm64/base.odex"
+# 609436328  2026-11-30 01:48  system:install   （微信，speed/Quick）
+# 425788072  2026-11-30 01:16  system:install   （QQ，interpret-only）
+```
